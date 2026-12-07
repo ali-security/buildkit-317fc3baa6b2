@@ -13,9 +13,15 @@ Vagrant.configure("2") do |config|
       set -eux -o pipefail
       freebsd-version -kru
       kldload nullfs
-      # switching to "release_2" ensures compatibility with the current Vagrant box
-      sed -i '' 's/latest/release_2/' /usr/local/etc/pkg/repos/FreeBSD.conf
-      pkg install -y git runj
+      # the "release_2" package set was removed from the FreeBSD mirrors once 14.2 went
+      # EOL; use "quarterly" and pkg-static, as its packages target a newer 14.x than the box
+      sed -i '' 's/latest/quarterly/' /usr/local/etc/pkg/repos/FreeBSD.conf
+      env IGNORE_OSVERSION=yes pkg-static install -y git
+      # runj newer than 0.2.0_9 hangs after the container exits (samuelkarp/runj#72); pin it
+      # the way upstream buildkit's later test-os.yml does
+      fetch -o /tmp/runj.pkg https://pkg.FreeBSD.org/FreeBSD:14:amd64/release_5/All/runj-0.2.0_9.pkg
+      test "$(sha256 -q /tmp/runj.pkg)" = c653f741c87e0764e1ede0e3bc711c412f727aa42ab0a205ba189589e40349bc
+      env IGNORE_OSVERSION=yes ASSUME_ALWAYS_YES=yes pkg-static add /tmp/runj.pkg
       mkdir -p /vagrant/coverage /vagrant/.tmp/logs
     SHELL
   end

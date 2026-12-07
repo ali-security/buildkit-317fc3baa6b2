@@ -9,28 +9,81 @@ permissions:
   contents: read
 
 on:
-  schedule:
-    - cron: '0 10 * * *'
   workflow_dispatch:
-  push:
-    branches:
-      - 'master'
-      - 'v[0-9]+.[0-9]+'
-  pull_request:
-    paths-ignore:
-      - 'README.md'
-      - 'docs/**'
-      - 'frontend/dockerfile/docs/**'
+    inputs:
+      test-filter:
+        description: 'Space-separated Go test names to run instead of the full suite'
+        required: false
+        default: ''
 
 env:
   GO_VERSION: "1.25"
   SETUP_BUILDX_VERSION: "edge"
   SETUP_BUILDKIT_IMAGE: "moby/buildkit:latest"
   DESTDIR: "./bin"
+  DOCKER_BUILD_SUMMARY: "false"
+  DOCKER_BUILD_RECORD_UPLOAD: "false"
 
 jobs:
+  module-zip:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      -
+        name: Checkout
+        uses: actions/checkout@v5
+        with:
+          path: src
+      -
+        name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: "${{ env.GO_VERSION }}"
+          cache-dependency-path: src/go.sum
+      -
+        name: Create module zip
+        run: |
+          mkdir -p "${{ runner.temp }}/mkzip" "${{ runner.temp }}/module-zip"
+          cd "${{ runner.temp }}/mkzip"
+          cat > main.go <<'EOF'
+          package main
+
+          import (
+          	"log"
+          	"os"
+
+          	"golang.org/x/mod/module"
+          	"golang.org/x/mod/zip"
+          )
+
+          func main() {
+          	m := module.Version{Path: os.Args[1], Version: os.Args[2]}
+          	f, err := os.Create(os.Args[4])
+          	if err != nil {
+          		log.Fatal(err)
+          	}
+          	defer f.Close()
+          	if err := zip.CreateFromDir(f, m, os.Args[3]); err != nil {
+          		log.Fatal(err)
+          	}
+          }
+          EOF
+          go mod init example.com/mkzip
+          go get golang.org/x/mod@v0.24.0
+          go run . github.com/moby/buildkit v0.25.1 "${{ github.workspace }}/src" "${{ runner.temp }}/module-zip/v0.25.1.zip"
+          unzip -l "${{ runner.temp }}/module-zip/v0.25.1.zip" | tail -1
+      -
+        name: Upload module zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: module-zip
+          path: ${{ runner.temp }}/module-zip/v0.25.1.zip
+          if-no-files-found: error
+          retention-days: 1
+
   build:
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -75,6 +128,7 @@ jobs:
 
   test-windows-amd64:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
     needs:
       - build
     env:
@@ -112,6 +166,21 @@ jobs:
             worker: containerd
             pkg: ./...
             skip-integration-tests: 1
+          # Unit tests on macOS. Packages excluded here need buildkitd's snapshot
+          # mounts (snapshot/localmounter_darwin.go returns "not implemented") or the
+          # registry mirror the integration harness starts in worker TestMain.
+          - os: macos-latest
+            pkg: ./...
+            skip-integration-tests: 1
+            exclude-pkgs: 'github.com/moby/buildkit/(cache|cache/contenthash|source/git|source/http|worker/containerd)'
+          # Unit tests on Linux, as root like upstream's integration-tests image (bind
+          # mounts and overlay need root). worker/runc and worker/containerd only hold
+          # integration tests whose TestMain needs the registry binary from that image.
+          - os: ubuntu-24.04
+            pkg: ./...
+            skip-integration-tests: 1
+            sudo: 1
+            exclude-pkgs: 'github.com/moby/buildkit/worker/(runc|containerd)'
     steps:
       -
         name: Prepare
@@ -141,15 +210,23 @@ jobs:
         uses: actions/setup-go@v6
         with:
           go-version: "${{ env.GO_VERSION }}"
-          cache: false
+          cache-dependency-path: go.sum
+      -
+        name: Install gotestsum
+        if: runner.os != 'Windows'
+        run: |
+          go install gotest.tools/gotestsum@v1.9.0
+          echo "$(go env GOPATH)/bin" >> $GITHUB_PATH
       -
         name: Download artifacts
+        if: runner.os == 'Windows'
         uses: actions/download-artifact@v5
         with:
           name: buildkit-windows-amd64
           path: ${{ github.workspace }}\bin
       -
         name: Add bin folder to Path
+        if: runner.os == 'Windows'
         run: |
           echo "${{ github.workspace }}\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       -
@@ -159,25 +236,29 @@ jobs:
           SKIP_INTEGRATION_TESTS: ${{ matrix.skip-integration-tests }}
         run: |
           mkdir -p ./bin/testreports
-          gotestsum \
+          testFilter="${{ inputs.test-filter }}"
+          filterFlags=""
+          if [ -n "$testFilter" ]; then
+            filterFlags="-run ^($(echo "$testFilter" | tr ' ' '|'))\$"
+          fi
+          testPkgs="${{ env.TESTPKG }}"
+          if [ -n "${{ matrix.exclude-pkgs }}" ]; then
+            echo "Excluded packages on ${{ runner.os }}: ${{ matrix.exclude-pkgs }}"
+            testPkgs=$(go list -mod=vendor ${testPkgs} | grep -vxE '${{ matrix.exclude-pkgs }}' | tr '\n' ' ')
+          fi
+          runAs=""
+          if [ -n "${{ matrix.sudo }}" ]; then
+            runAs="sudo -E env PATH=$PATH"
+          fi
+          $runAs gotestsum \
             --jsonfile="./bin/testreports/go-test-report-${{ env.TEST_REPORT_NAME }}.json" \
             --junitfile="./bin/testreports/junit-report-${{ env.TEST_REPORT_NAME }}.xml" \
-            --packages="${{ env.TESTPKG }}" \
+            --packages="${testPkgs}" \
             -- \
               "-mod=vendor" \
               "-coverprofile" "./bin/testreports/coverage-${{ env.TEST_REPORT_NAME }}.txt" \
-              "-covermode" "atomic" ${{ env.TESTFLAGS }}
+              "-covermode" "atomic" ${{ env.TESTFLAGS }} $filterFlags
         shell: bash
-      -
-        name: Send to Codecov
-        if: always()
-        uses: codecov/codecov-action@v5
-        with:
-          directory: ./bin/testreports
-          env_vars: RUNNER_OS
-          flags: unit
-          disable_file_fixes: true
-          token: ${{ secrets.CODECOV_TOKEN }}  # used to upload coverage reports: https://github.com/moby/buildkit/pull/4660#issue-2142122533
       -
         name: Generate annotations
         if: always()
@@ -193,12 +274,33 @@ jobs:
           path: ./bin/testreports
           retention-days: 1
       -
+        name: Test summary
+        if: always()
+        shell: bash
+        run: |
+          jq -r -s '
+            (map(select(.Action == "output" and .Test != null and (.Output | test("^\\s+\\S+\\.go:[0-9]+: "))))
+              | group_by(.Package + " " + .Test)
+              | map({key: (.[0].Package + " " + .[0].Test), value: (.[-1].Output | sub("^\\s+\\S+\\.go:[0-9]+: "; "") | sub("\\s+$"; ""))})
+              | from_entries) as $why
+            | map(select(.Test != null and (.Action == "pass" or .Action == "fail" or .Action == "skip"))) as $r
+            | "Test results (${{ env.TEST_REPORT_NAME }}): \($r | map(select(.Action == "pass")) | length) passed, \($r | map(select(.Action == "fail")) | length) failed, \($r | map(select(.Action == "skip")) | length) skipped",
+              ($r | map(select(.Action == "skip") | {t: ((.Package | sub("^github.com/moby/buildkit/"; "")) + " " + (.Test | sub("^TestIntegration/slice=[0-9]+-[0-9]+/"; ""))), why: (($why[.Package + " " + .Test] // "") as $w
+                  # upstream tests that call t.Skip()/t.SkipNow() with no message
+                  | if $w != "" then $w
+                    elif (.Test | test("/frontend=client$")) then "variant not applicable: the test exercises buildctl --frontend flags, which the in-process client frontend has no form of (clientFrontend.RequiresBuildctl calls t.Skip()); the frontend=builtin variant of the same test runs"
+                    elif (.Test | test("/TestBridgeNetworking/")) then "Linux CNI-bridge test: upstream enables it (BUILDKIT_RUN_NETWORK_INTEGRATION_TESTS=1) only in its Linux integration-tests image that ships the CNI bridge; the Windows containerd worker has no bridge network, so upstream Windows CI skips it too"
+                    else "no reason printed" end)})
+                | group_by(.why)[] | "SKIPPED (\(.[0].why)): \(map(.t) | join(", "))")
+          ' ./bin/testreports/go-test-report-${{ env.TEST_REPORT_NAME }}.json
+      -
         name: Dump context
         if: failure()
         uses: crazy-max/ghaction-dump-context@v2
 
   test-freebsd-amd64:
     runs-on: ubuntu-22.04
+    timeout-minutes: 35
     needs:
       - build
     env:
@@ -233,6 +335,11 @@ jobs:
           sudo apt-get install -y libvirt-dev libvirt-daemon libvirt-daemon-system vagrant vagrant-libvirt ruby-libvirt
           sudo systemctl enable --now libvirtd
           sudo chmod a+rw /var/run/libvirt/libvirt-sock
+          # Newer releases of vagrant-libvirt's fog dependencies need newer excon/json than
+          # vagrant embeds (Gem::ConflictError); pin them to their versions at the v0.25.1 release.
+          for gem in multi_json:1.17.0 formatador:1.2.1 fog-core:2.6.0 fog-json:1.2.0 fog-libvirt:0.13.2; do
+            vagrant plugin install "${gem%%:*}" --plugin-version "${gem##*:}"
+          done
           vagrant plugin install vagrant-libvirt
           vagrant --version
       -
@@ -261,6 +368,7 @@ jobs:
 
   sandbox-build:
     if: ${{ github.repository == 'moby/buildkit' }}
+    timeout-minutes: 45
     runs-on: ${{ matrix.platform == 'linux/arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     strategy:
       fail-fast: false
